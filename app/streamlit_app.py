@@ -22,6 +22,13 @@ from PIL import Image
 import matplotlib.pyplot as plt
 import cv2
 
+# pydicom is optional: only needed for DICOM uploads
+try:
+    import pydicom
+    PYDICOM_AVAILABLE = True
+except ImportError:
+    PYDICOM_AVAILABLE = False
+
 # Add project root to path so we can import src modules
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -29,6 +36,7 @@ sys.path.insert(0, str(project_root))
 from src.model import PneumoniaClassifier
 from src.dataset import get_transforms
 from src.explain import GradCAMExplainer
+from src.evaluate import plot_roc_curve, plot_precision_recall_curve, plot_training_history
 
 
 # ============================================================================
@@ -146,13 +154,74 @@ def load_model_cached(checkpoint_path: str):
 
 
 # ============================================================================
+# DICOM Loader Helper
+# ============================================================================
+
+def load_dicom(file_obj) -> Image.Image:
+    """
+    Load a DICOM file and return a PIL RGB Image.
+
+    Handles the most common DICOM photometric representations:
+    - MONOCHROME1 (high value = dark) → inverted before display
+    - MONOCHROME2 (high value = bright) → direct
+    - RGB / YBR → passed through as-is
+
+    Window/level normalisation is applied so the image looks like a standard
+    chest X-ray rather than a raw 12-bit or 16-bit pixel dump.
+
+    Args:
+        file_obj: File-like object (from st.file_uploader).
+
+    Returns:
+        PIL Image in RGB mode.
+
+    Raises:
+        ImportError: if pydicom is not installed.
+        ValueError:  if the DICOM pixel data cannot be decoded.
+    """
+    if not PYDICOM_AVAILABLE:
+        raise ImportError(
+            "pydicom is not installed. Run `pip install pydicom` to enable DICOM support."
+        )
+
+    ds = pydicom.dcmread(file_obj)
+    pixel_array = ds.pixel_array.astype(np.float32)
+
+    # Invert MONOCHROME1 (bone = black in MONOCHROME1 → looks like a film negative)
+    photometric = getattr(ds, 'PhotometricInterpretation', 'MONOCHROME2').strip()
+    if photometric == 'MONOCHROME1':
+        pixel_array = pixel_array.max() - pixel_array
+
+    # Window / level normalisation → map to [0, 255]
+    p_low, p_high = np.percentile(pixel_array, [1, 99])
+    pixel_array = np.clip(pixel_array, p_low, p_high)
+    pixel_array = ((pixel_array - p_low) / max(p_high - p_low, 1e-6) * 255).astype(np.uint8)
+
+    # Convert grayscale → RGB so the rest of the pipeline stays unchanged
+    if pixel_array.ndim == 2:
+        pil_image = Image.fromarray(pixel_array, mode='L').convert('RGB')
+    else:
+        # Already 3-channel (e.g. YBR or colour DICOM)
+        pil_image = Image.fromarray(pixel_array).convert('RGB')
+
+    return pil_image
+
+
+# ============================================================================
 # Main App: File Upload and Prediction
 # ============================================================================
 
+# Tell the user whether DICOM is supported in this environment
+if not PYDICOM_AVAILABLE:
+    st.info(
+        "ℹ️  DICOM support is not installed in this environment. "
+        "To enable it, run `pip install pydicom` and restart the app."
+    )
+
 uploaded_file = st.file_uploader(
-    "Upload a chest X-ray image (JPG/PNG)",
-    type=['jpg', 'jpeg', 'png'],
-    help="Upload a 1024x1024 chest X-ray image"
+    "Upload a chest X-ray image (JPG / PNG / DICOM)",
+    type=['jpg', 'jpeg', 'png', 'dcm'],
+    help="Accepts standard X-ray images (JPG/PNG) or DICOM files (.dcm)"
 )
 
 if uploaded_file is not None:
@@ -161,8 +230,13 @@ if uploaded_file is not None:
         with st.spinner("Loading model..."):
             model, device = load_model_cached(model_path)
 
-        # Load image
-        image = Image.open(uploaded_file).convert('RGB')
+        # Load image — handle both standard formats and DICOM
+        file_name = uploaded_file.name.lower()
+        if file_name.endswith('.dcm'):
+            image = load_dicom(uploaded_file)
+            st.caption("📂 DICOM file loaded and converted to display format")
+        else:
+            image = Image.open(uploaded_file).convert('RGB')
         image_np = np.array(image)
 
         # Prepare for prediction
@@ -330,6 +404,60 @@ if uploaded_file is not None:
 else:
     # No file uploaded yet
     st.info("👆 Upload a chest X-ray image to get started")
+
+# ============================================================================
+# Model Evaluation Plots (shown when plots exist from training)
+# ============================================================================
+
+st.markdown("---")
+st.header("📊 Model Evaluation")
+
+eval_plots_dir = project_root / "models" / "evaluation_plots"
+roc_path    = eval_plots_dir / "roc_curve.png"
+pr_path     = eval_plots_dir / "pr_curve.png"
+hist_path   = eval_plots_dir / "training_history.png"
+
+if roc_path.exists() or pr_path.exists():
+    st.markdown(
+        "These plots were generated on the **held-out test set** after training. "
+        "They show model performance across all classification thresholds — "
+        "not just the default 0.5 cutoff."
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        if roc_path.exists():
+            st.subheader("ROC Curve")
+            st.image(str(roc_path), use_column_width=True)
+            st.caption(
+                "**ROC curve** — True Positive Rate vs. False Positive Rate at every threshold. "
+                "AUC = 1.0 is perfect; AUC = 0.5 is random. "
+                "The marked operating point sits at ~10% FPR."
+            )
+
+    with col2:
+        if pr_path.exists():
+            st.subheader("Precision-Recall Curve")
+            st.image(str(pr_path), use_column_width=True)
+            st.caption(
+                "**PR curve** — more informative than ROC for imbalanced datasets. "
+                "The dashed line shows the random-classifier baseline (≈ class prevalence). "
+                "Higher Average Precision (AP) means fewer missed cases and fewer false alarms."
+            )
+
+    if hist_path.exists():
+        st.subheader("Training History")
+        st.image(str(hist_path), use_column_width=True)
+        st.caption(
+            "**Training curves** — loss, AUC-ROC, and F1 per epoch on train vs. validation set. "
+            "Converging curves with no large val/train gap indicate the model generalises well."
+        )
+else:
+    st.info(
+        "Evaluation plots will appear here after training. "
+        "Run `python src/train.py` to generate them."
+    )
 
 # ============================================================================
 # Footer

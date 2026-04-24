@@ -31,6 +31,7 @@ from sklearn.metrics import (
 
 from src.dataset import get_data_loaders, get_class_weights
 from src.model import get_model
+from src.evaluate import save_evaluation_plots
 
 
 def train_one_epoch(
@@ -98,7 +99,8 @@ def evaluate(
     model: nn.Module,
     loader: torch.utils.data.DataLoader,
     criterion: nn.Module,
-    device: torch.device
+    device: torch.device,
+    return_arrays: bool = False,
 ) -> Dict[str, float]:
     """
     Evaluate the model on a validation or test set.
@@ -169,7 +171,7 @@ def evaluate(
     f1 = f1_score(all_labels, all_preds, zero_division=0)
     auc_roc = roc_auc_score(all_labels, all_probs)
 
-    return {
+    metrics = {
         'loss': avg_loss,
         'accuracy': accuracy,
         'precision': precision,
@@ -177,6 +179,10 @@ def evaluate(
         'f1': f1,
         'auc_roc': auc_roc
     }
+
+    if return_arrays:
+        return metrics, all_labels, all_probs
+    return metrics
 
 
 def main():
@@ -344,9 +350,11 @@ def main():
         # Learning rate scheduler step
         scheduler.step()
 
-    # Evaluate on test set
+    # Evaluate on test set (request raw arrays for evaluation plots)
     print(f"\n--- Testing on test set ---")
-    test_metrics = evaluate(model, test_loader, criterion, device)
+    test_metrics, y_true, y_prob = evaluate(
+        model, test_loader, criterion, device, return_arrays=True
+    )
     print(f"Test loss: {test_metrics['loss']:.4f}")
     print(f"Test accuracy: {test_metrics['accuracy']:.4f}")
     print(f"Test precision: {test_metrics['precision']:.4f}")
@@ -359,6 +367,10 @@ def main():
     with open(history_path, 'w') as f:
         json.dump(history, f, indent=2)
     print(f"\nTraining history saved to {history_path}")
+
+    # Generate and save evaluation plots (ROC, PR curve, training history)
+    plots_dir = str(output_dir / 'evaluation_plots')
+    save_evaluation_plots(y_true, y_prob, history=history, output_dir=plots_dir)
 
     print(f"\nBest checkpoint: best_model.pth (epoch {best_epoch}, AUC={best_val_auc:.4f})")
 
